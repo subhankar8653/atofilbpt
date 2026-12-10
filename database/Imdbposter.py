@@ -7,7 +7,26 @@ from info import IMAGE_FETCH
 from imdb import Cinemagoer
 
 
-ia = Cinemagoer()
+class _NoIMDb:
+    """Used when the installed cinemagoer cannot work online (new versions default to a local S3 database
+    that does not exist on Railway). The bot then simply skips IMDb details instead of crashing at startup."""
+    def search_movie(self, *args, **kwargs):
+        return []
+
+    def get_movie(self, *args, **kwargs):
+        raise RuntimeError("IMDb access system unavailable")
+
+
+def _make_imdb():
+    for args in (("http",), ()):          # web scraper first (works on cinemagoer==2023.5.1), then library default
+        try:
+            return Cinemagoer(*args)
+        except Exception as exc:
+            print(f"[imdb] Cinemagoer{args} unavailable: {exc}")
+    return _NoIMDb()
+
+
+ia = _make_imdb()
 LONG_IMDB_DESCRIPTION = False
 
 def list_to_str(lst):

@@ -62,8 +62,8 @@ qrcode
 textblob
 langdetect 
 
-# IMDB
-cinemagoer
+# IMDB (pinned: newer releases default to a local S3 db and crash on startup)
+cinemagoer==2023.5.1
 
 # Fast fuzzy title matching (optional: code falls back to difflib)
 rapidfuzz
