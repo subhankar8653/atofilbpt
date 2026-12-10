@@ -1,4 +1,5 @@
 from aiohttp import web
+import asyncio
 import re
 import math
 import logging
@@ -10,7 +11,15 @@ from aiohttp.http_exceptions import BadStatusLine
 from LucyBot.Bot import multi_clients, work_loads, Codeflix
 from LucyBot.server.exceptions import FIleNotFound, InvalidHash
 from LucyBot.zzint import StartTime, __version__
-from LucyBot.util.custom_dl import ByteStreamer
+from LucyBot.util.custom_dl import (
+    ByteStreamer, select_best_client, acquire_stream_slot, release_stream_slot, range_math,
+    ACTIVE_STREAMS, STREAM_PARALLELISM, MAX_CONCURRENT_STREAMS,
+)
+from LucyBot.Bot import client_avg_mbps
+from LucyBot.meta import resolver as meta
+from LucyBot.meta import settings as meta_settings
+from LucyBot.meta.parser import parse_name
+from urllib.parse import quote as _urlquote
 from LucyBot.util.time_format import get_readable_time
 from LucyBot.util.render_template import render_page
 from database.ia_filterdb import get_search_results
@@ -99,7 +108,7 @@ async def api_search_handler(request: web.Request):
                 "caption":   f.caption or "",
             })
 
-        return web.json_response({"files": result, "total": len(result)})
+        return web.json_response({"files": _annotate(result), "total": len(result)})
 
     except Exception as e:
         logging.error(f"API search error: {e}")
@@ -329,7 +338,15 @@ async def api_trending_handler(request: web.Request):
             "all":      ".",
         }
         q = query_map.get(category, ".")
-        files, _, total = await get_search_results(None, q, max_results=limit)
+        want_parse = category in ("series", "movies")
+        files, _, total = await get_search_results(None, q, max_results=limit * (6 if want_parse else 1))
+        if want_parse:  # detect by parsing the name, not by a "S0" substring
+            kept = []
+            for f in files:
+                is_tv = parse_name(f.file_name or "", f.caption).is_series
+                if (category == "series") == is_tv:
+                    kept.append(f)
+            files = kept[:limit]
 
         result = []
         for f in files:
@@ -341,11 +358,182 @@ async def api_trending_handler(request: web.Request):
                 "caption":   f.caption or "",
             })
 
-        return web.json_response({"files": result, "total": len(result)})
+        return web.json_response({"files": _annotate(result), "total": len(result)})
 
     except Exception as e:
         logging.error(f"Trending API error: {e}")
         return web.json_response({"files": [], "total": 0}, status=500)
+
+
+
+# ── parsed-name helper: every file in search/trending now carries kind/title/season/episode/quality ──
+def _annotate(files: list) -> list:
+    for f in files:
+        p = parse_name(f.get("file_name") or "", f.get("caption"))
+        f.update({
+            "kind": p.kind_guess, "title": p.title, "year": p.year, "season": p.season,
+            "episode": p.episode, "episodeEnd": p.episode_end, "quality": p.quality,
+            "languages": p.languages, "isSeries": p.is_series, "isPack": p.is_pack,
+        })
+    return files
+
+
+def _clean_name(name: str) -> str:
+    name = re.sub(r"@\S+", "", name or "")
+    name = re.sub(r"\[.*?@.*?\]|\(.*?@.*?\)", "", name)
+    name = re.sub(r"www\.\S+|t\.me/\S+", "", name, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", name).strip()
+
+
+def _file_payload(f) -> dict:
+    return {"file_id": f.file_id, "file_name": _clean_name(f.file_name or ""),
+            "file_size": f.file_size or 0, "caption": f.caption or ""}
+
+
+def _int_q(request, key, default, lo, hi):
+    try:
+        return max(lo, min(int(request.rel_url.query.get(key, default)), hi))
+    except (TypeError, ValueError):
+        return default
+
+
+# ── /api/meta — poster + banner + logo + type (movie|series|anime) for ONE file name or title ──
+@routes.get("/api/meta")
+async def api_meta(request: web.Request):
+    q = request.rel_url.query
+    with_ep = q.get("with_episode", "").lower() in ("1", "true", "yes")
+    try:
+        if q.get("file_name"):
+            data = await meta.resolve_file(q["file_name"], q.get("caption"), with_episode=with_ep)
+        elif q.get("title"):
+            year = int(q["year"]) if q.get("year", "").isdigit() else None
+            season = int(q["season"]) if q.get("season", "").isdigit() else None
+            episode = int(q["episode"]) if q.get("episode", "").isdigit() else None
+            data = await meta.resolve_title(q["title"], year, q.get("kind", "auto"), season, episode, with_episode=with_ep)
+        else:
+            return web.json_response({"error": "file_name or title required"}, status=400)
+        return web.json_response(data, headers={"Cache-Control": "public, max-age=600"})
+    except Exception as e:
+        logging.error(f"/api/meta error: {e}")
+        return web.json_response({"error": "meta lookup failed"}, status=500)
+
+
+@routes.post("/api/meta/batch")
+async def api_meta_batch(request: web.Request):
+    try:
+        body = await request.json()
+        items = (body.get("files") or [])[: meta_settings.META_BATCH_MAX]
+        results = await meta.resolve_many(items, with_episode=bool(body.get("with_episode")))
+        return web.json_response({"items": results})
+    except Exception as e:
+        logging.error(f"/api/meta/batch error: {e}")
+        return web.json_response({"items": []}, status=500)
+
+
+# ── /api/home — ONE call returns ready cards (files + artwork + type); replaces N browser->TMDB calls ──
+_HOME_PREFILTER = {
+    "movies":    lambda p: not p.is_series,
+    "webseries": lambda p: p.is_series,
+    "korean":    lambda p: p.is_series,
+}
+
+
+@routes.get("/api/home")
+async def api_home(request: web.Request):
+    category = request.rel_url.query.get("category", "all").lower()
+    limit = _int_q(request, "limit", 12, 1, meta_settings.META_BATCH_MAX)
+    page = _int_q(request, "page", 1, 1, 500)
+    batch = _int_q(request, "batch", 200, 20, 400)
+    prefilter = _HOME_PREFILTER.get(category)
+    items, seen_keys, scanned, exhausted = [], set(), 0, False
+    try:
+        from LucyBot.meta.parser import base_title_key
+        offset = (page - 1) * batch
+        for _round in range(3):                      # scan up to 3 DB pages until we have enough cards
+            files, next_offset, total = await get_search_results(None, ".", max_results=batch, offset=offset)
+            scanned += len(files)
+            cands = []
+            for f in files:
+                p = parse_name(f.file_name or "", f.caption)
+                key = base_title_key(p.title)
+                if len(key) < 2 or key in seen_keys:
+                    continue
+                if prefilter and not prefilter(p):
+                    continue
+                seen_keys.add(key)
+                cands.append((f, p))
+            cands = cands[: max(limit * 3, 24)]
+            resolved = await asyncio.gather(*[meta.resolve_parsed(p) for _, p in cands], return_exceptions=True)
+            for (f, _p), r in zip(cands, resolved):
+                if isinstance(r, Exception):
+                    continue
+                if category not in ("all", "") and r.get("category") != category:
+                    continue
+                r = dict(r)
+                r["id"] = r.get("id") or f.file_id
+                r["_file"] = _file_payload(f)
+                items.append(r)
+            if len(items) >= limit or not next_offset:
+                exhausted = not next_offset
+                break
+            offset = next_offset
+        return web.json_response(
+            {"items": items[:limit], "rawApiCount": scanned, "page": page, "hasMore": not exhausted},
+            headers={"Cache-Control": "public, max-age=120"},
+        )
+    except Exception as e:
+        logging.error(f"/api/home error: {e}")
+        return web.json_response({"items": [], "rawApiCount": 0, "page": page, "hasMore": False}, status=500)
+
+
+# ── /api/cover — branded gradient SVG used when a title has no artwork at all ──
+@routes.get("/api/cover")
+async def api_cover(request: web.Request):
+    import html as _html
+    import zlib
+    text = (request.rel_url.query.get("text") or "Media").strip()[:80] or "Media"
+    portrait = request.rel_url.query.get("o", "") == "portrait"
+    w, h = (400, 600) if portrait else (1280, 720)
+    hue = zlib.crc32(text.encode()) % 360
+    words, lines, cur = text.split(), [], ""
+    for wd in words:
+        if len(cur) + len(wd) + 1 > (14 if portrait else 28) and cur:
+            lines.append(cur)
+            cur = wd
+        else:
+            cur = f"{cur} {wd}".strip()
+    lines.append(cur)
+    lines = lines[:4]
+    size = 42 if portrait else 64
+    y0 = h / 2 - (len(lines) - 1) * size * 0.6
+    tspans = "".join(
+        f'<text x="{w/2}" y="{y0 + i * size * 1.2}" text-anchor="middle" font-family="Arial,sans-serif" '
+        f'font-size="{size}" font-weight="700" fill="#fff" fill-opacity="0.92">{_html.escape(l)}</text>'
+        for i, l in enumerate(lines)
+    )
+    svg = (f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}">'
+           f'<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">'
+           f'<stop offset="0" stop-color="hsl({hue},65%,38%)"/><stop offset="1" stop-color="hsl({(hue+50)%360},70%,16%)"/>'
+           f'</linearGradient></defs><rect width="100%" height="100%" fill="url(#g)"/>{tspans}</svg>')
+    return web.Response(text=svg, content_type="image/svg+xml", headers={"Cache-Control": "public, max-age=86400"})
+
+
+# ── /api/health — quick look at speed-related state (clients, streams, caches) ──
+@routes.get("/api/health")
+async def api_health(_):
+    from LucyBot.meta import providers as _prov
+    return web.json_response({
+        "status": "ok",
+        "uptime": get_readable_time(time.time() - StartTime),
+        "clients": len(multi_clients),
+        "work_loads": dict(work_loads),
+        "active_streams": len(ACTIVE_STREAMS),
+        "max_concurrent_streams": MAX_CONCURRENT_STREAMS,
+        "stream_parallelism": STREAM_PARALLELISM,
+        "avg_mbps": {str(k): round(v, 2) for k, v in client_avg_mbps.items()},
+        "tmdb_enabled": _prov.tmdb_enabled(),
+        "meta_cache_entries": len(meta._CORE),
+    })
 
 
 @routes.get("/", allow_head=True)
@@ -825,52 +1013,51 @@ async def stream_handler(request: web.Request):
         raise web.HTTPInternalServerError(text=str(e))
 
 
-class_cache = {}
+_streamers = {}
+
+
+def _streamer_for(client, index: int) -> ByteStreamer:
+    st = _streamers.get(index)
+    if st is None or st.client is not client:
+        st = _streamers[index] = ByteStreamer(client, index)
+    return st
+
+
+def _content_disposition(disposition: str, file_name: str) -> str:
+    ascii_name = file_name.encode("ascii", "ignore").decode().replace('"', "").strip() or "file"
+    return f"{disposition}; filename=\"{ascii_name}\"; filename*=UTF-8''{_urlquote(file_name, safe='')}"
 
 
 async def media_streamer(request: web.Request, id: int, secure_hash: str, disposition: str = "inline"):
-    range_header = request.headers.get("Range", None)
+    range_header = request.headers.get("Range")
 
-    index = min(work_loads, key=work_loads.get)
-    faster_client = multi_clients[index]
-
-    if MULTI_CLIENT:
-        logging.info(f"Client {index} is now serving: {request.remote}")
-
-    tg_connect = class_cache.get(faster_client) or ByteStreamer(faster_client)
-    class_cache[faster_client] = tg_connect
-
-    file_id = await tg_connect.get_file_properties(id)
+    index = select_best_client(0)
+    client = multi_clients[index]
+    streamer = _streamer_for(client, index)
+    file_id = await streamer.get_file_properties(id)
 
     if file_id.unique_id[:6] != secure_hash:
         logging.debug(f"Invalid hash for message with ID {id}")
         raise InvalidHash
 
     file_size = file_id.file_size
-
+    from_bytes, until_bytes = 0, file_size - 1
     if range_header:
-        try:
-            match = re.match(r"bytes=(\d+)-(\d*)", range_header)
-            from_bytes = int(match.group(1))
-            until_bytes = int(match.group(2)) if match.group(2) else file_size - 1
-        except Exception:
+        m = re.match(r"bytes=(\d*)-(\d*)", range_header)
+        if not m or (not m.group(1) and not m.group(2)):
             return web.Response(status=400, text="Invalid Range header")
-    else:
-        from_bytes = 0
-        until_bytes = file_size - 1
+        if m.group(1):
+            from_bytes = int(m.group(1))
+            until_bytes = int(m.group(2)) if m.group(2) else file_size - 1
+        else:                                   # suffix range: last N bytes
+            from_bytes = max(file_size - int(m.group(2)), 0)
+    until_bytes = min(until_bytes, file_size - 1)
 
-    if until_bytes >= file_size or from_bytes < 0 or until_bytes < from_bytes:
-        return web.Response(
-            status=416,
-            text="416: Range Not Satisfiable",
-            headers={"Content-Range": f"bytes */{file_size}"},
-        )
+    if from_bytes < 0 or from_bytes >= file_size or until_bytes < from_bytes:
+        return web.Response(status=416, text="416: Range Not Satisfiable",
+                            headers={"Content-Range": f"bytes */{file_size}"})
 
-    chunk_size = 1024 * 1024
-    offset = from_bytes - (from_bytes % chunk_size)
-    first_part_cut = from_bytes - offset
-    last_part_cut = until_bytes % chunk_size + 1
-    part_count = math.ceil(until_bytes / chunk_size) - math.floor(offset / chunk_size)
+    offset, first_cut, last_cut, part_count = range_math(from_bytes, until_bytes)
     req_length = until_bytes - from_bytes + 1
 
     mime_type = file_id.mime_type or "application/octet-stream"
@@ -881,28 +1068,61 @@ async def media_streamer(request: web.Request, id: int, secure_hash: str, dispos
         except (IndexError, AttributeError):
             file_name = f"{secrets.token_hex(2)}.unknown"
 
-    response = web.StreamResponse(
-        status=206 if range_header else 200,
-        reason="Partial Content" if range_header else "OK",
-        headers={
-            "Content-Type": mime_type,
-            "Content-Length": str(req_length),
-            "Content-Range": f"bytes {from_bytes}-{until_bytes}/{file_size}",
-            "Content-Disposition": f'{disposition}; filename="{file_name}"',
-            "Accept-Ranges": "bytes",
-        },
-    )
+    headers = {
+        "Content-Type": mime_type,
+        "Content-Length": str(req_length),
+        "Content-Disposition": _content_disposition(disposition, file_name),
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "public, max-age=3600",
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges",
+    }
+    if range_header:
+        headers["Content-Range"] = f"bytes {from_bytes}-{until_bytes}/{file_size}"
+    status = 206 if range_header else 200
 
-    await response.prepare(request)
+    if request.method == "HEAD":                # no Telegram traffic for HEAD
+        return web.Response(status=status, headers=headers)
 
+    # let the other bots help fetching chunks of this same stream
+    extra = []
+    if len(multi_clients) > 1:
+        others = sorted((i for i in multi_clients if i != index), key=lambda i: work_loads.get(i, 0))[:3]
+
+        async def prep(i):
+            try:
+                st = _streamer_for(multi_clients[i], i)
+                return i, st, await st.get_file_properties(id)
+            except Exception as exc:
+                logging.debug(f"helper client {i} skipped: {exc}")
+                return None
+
+        extra = [r for r in await asyncio.gather(*[prep(i) for i in others]) if r]
+
+    if not await acquire_stream_slot():
+        return web.Response(status=503, text="Server is busy, retry in a few seconds.",
+                            headers={"Retry-After": "5"})
+
+    gen = None
+    response = None
     try:
-        async for chunk in tg_connect.yield_file(
-            file_id, index, offset, first_part_cut, last_part_cut, part_count, chunk_size
-        ):
+        response = web.StreamResponse(status=status, headers=headers)
+        await response.prepare(request)
+        gen = streamer.stream(file_id, index, id, offset, first_cut, last_cut, part_count, extra=extra,
+                              label=file_name)
+        async for chunk in gen:
             await response.write(chunk)
+        await response.write_eof()
+        return response
+    except (ConnectionResetError, ConnectionError, asyncio.CancelledError):
+        # viewer seeked / closed the player – normal, just stop fetching
+        raise
     except Exception as e:
         logging.exception(f"Error streaming file: {e}")
+        if response is not None and response.prepared:
+            return response                      # headers already sent – cannot change status any more
+        return web.Response(status=500, text="Streaming error")
     finally:
-        await response.write_eof()
-
-    return response
+        if gen is not None:
+            await gen.aclose()
+        release_stream_slot()

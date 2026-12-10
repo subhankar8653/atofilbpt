@@ -1,45 +1,56 @@
-# SuhaniBots - AutoFilter Bot
+# SuhaniBots – Railway deploy guide
 
-**Channel:** https://t.me/SuhaniBots
+Railway → **New Project → Deploy from GitHub repo** (Dockerfile auto-detect) → **Variables** tab → add the vars below →
+**Settings → Networking → Generate Domain**.  Health check: `https://<domain>/api/health`
 
-## Railway Deployment Guide
+## 1) Required
+| Variable | Meaning |
+|---|---|
+| `API_ID`, `API_HASH` | my.telegram.org |
+| `BOT_TOKEN` | @BotFather |
+| `DATABASE_URI` | MongoDB URI (`DATABASE_URI2` optional 2nd DB) |
+| `DATABASE_NAME` | Mongo DB name |
+| `LOG_CHANNEL` | channel id (`-100…`). **Bot + all MULTI_TOKEN bots must be admin** – streaming reads files from here |
+| `ADMINS` | your Telegram id(s), space separated |
 
-### Step 1: Fork/Upload to GitHub
-1. Create a new GitHub repository
+## 2) Railway / links
+| Variable | Value |
+|---|---|
+| `PORT` | Railway sets automatically |
+| `NO_PORT` | `True` |
+| `FQDN` | optional – `RAILWAY_PUBLIC_DOMAIN` is auto-detected. Set only for a custom domain (no `https://`) |
+| `HAS_SSL` | `True` |
 
-### Step 2: Deploy on Railway
-1. Go to [railway.app](https://railway.app)
-2. Click **New Project** → **Deploy from GitHub repo**
-3. Select your repository
-4. Railway will auto-detect the Dockerfile
+## 3) Artwork + movie/series/anime detection
+| Variable | Default | Meaning |
+|---|---|---|
+| `TMDB_API_KEY` | – | Recommended. v3 key **or** v4 token. Without it Cinemeta/Metahub + AniList still give posters/banners |
+| `ENABLE_ANILIST` | True | anime banner/cover + anime detection |
+| `ENABLE_CINEMETA` | True | keyless fallback |
+| `META_CONCURRENCY` | 8 | parallel outbound metadata calls |
+| `META_CACHE_TTL_DAYS` | 30 | MongoDB cache lifetime (`media_meta_cache`) |
+| `META_CACHE_TTL_HOURS` | 24 | in-memory cache lifetime |
+| `META_BATCH_MAX` | 40 | max cards per `/api/home` call |
 
-### Step 3: Set Environment Variables
-In Railway dashboard → Variables, add these:
+## 4) Speed
+| Variable | Default | Meaning |
+|---|---|---|
+| `MULTI_TOKEN1…N` | – | extra bot tokens. Each also serves chunks of the same stream → faster + more viewers |
+| `STREAM_PARALLELISM` | 3 | simultaneous 1 MB chunks per viewer |
+| `STREAM_PREFETCH` | 3 | chunks buffered per viewer |
+| `MAX_CONCURRENT_STREAMS` | 30 | above this → clean `503 Retry-After` instead of OOM |
+| `BOT_WORKERS` | 150 | pyrogram handler workers |
 
-| Variable | Description |
-|----------|-------------|
-| `API_ID` | Your Telegram API ID (from my.telegram.org) |
-| `API_HASH` | Your Telegram API Hash |
-| `BOT_TOKEN` | Your Bot Token from @BotFather |
-| `DATABASE_URI` | MongoDB URI
-| `DATABASE_NAME` | MongoDB database name |
-| `LOG_CHANNEL` | Your log channel ID (e.g. -1001234567890) |
-| `ADMINS` | Your Telegram user ID |
-| `CHANNELS` | Channel ID for auto-indexing |
-| `PORT` | 8080 (default) |
-| `NO_PORT` | True |
+Everything else in `info.py` (VERIFY, shortener, premium, FSUB …) works exactly as before.
 
-### Optional Variables
-| Variable | Description |
-|----------|-------------|
-| `OWNERID` | Your Telegram user ID |
-| `AUTH_CHANNEL` | Force subscribe channel ID |
-| `SUPPORT_CHAT` | https://t.me/SuhaniBots |
-| `CHNL_LNK` | https://t.me/SuhaniBots |
-| `OWNER_LNK` | Your Telegram link |
+## Website (Vercel/Netlify) env
+`VITE_API_BASE` = your Railway domain · `VITE_BOT_USERNAME` · `VITE_CHANNEL_USERNAME`
+`VITE_TMDB_KEY…` are now only a *fallback* (used if the bot API is unreachable).
 
-### Step 4: Deploy
-Click **Deploy** - Railway will build using Dockerfile automatically!
+## API added
+`/api/home?category=all|movies|webseries|anime|cartoon|korean&limit=12&page=1` · `/api/meta?file_name=…|title=…` ·
+`POST /api/meta/batch` · `/api/cover?text=…` · `/api/health`. Existing endpoints unchanged (search/trending now also return
+`kind,title,year,season,episode,quality,languages`).
 
----
-Powered by **SuhaniBots** | https://t.me/SuhaniBots
+## Tests
+`for t in tests/test_*.py; do python3 $t; done`

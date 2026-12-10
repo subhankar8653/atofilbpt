@@ -18,9 +18,15 @@ def is_enabled(value, default):
 # Bot Information Configuration
 # ============================
 SESSION = environ.get('SESSION', 'Media_search')
-API_ID = int(environ.get('API_ID', ''))
-API_HASH = environ.get('API_HASH', '')
-BOT_TOKEN = environ.get('BOT_TOKEN', "")
+def _require(name: str) -> str:
+    value = environ.get(name, "").strip()
+    if not value:
+        raise SystemExit(f"❌ Missing required environment variable: {name}  (set it in Railway -> Variables)")
+    return value
+
+API_ID = int(_require('API_ID'))
+API_HASH = _require('API_HASH')
+BOT_TOKEN = _require('BOT_TOKEN')
 
 # ============================
 # Bot Settings Configuration
@@ -78,7 +84,7 @@ COLLECTION_NAME = environ.get('COLLECTION_NAME', 'Lucy_files')
 MOVIE_UPDATE_NOTIFICATION = is_enabled(environ.get('MOVIE_UPDATE_NOTIFICATION', "False"), False)  # Notification On (True) / Off (False)
 IMAGE_FETCH = is_enabled(environ.get('IMAGE_FETCH', "True"), True)  # On (True) / Off (False)
 OMDB_API_KEY = environ.get('OMDB_API_KEY', '')                            # OMDB API Key (legacy)
-TMDB_API_KEY = environ.get('TMDB_API_KEY', '')                            # TMDB API Key for movie posters on website (get free key from themoviedb.org)
+TMDB_API_KEY = environ.get('TMDB_API_KEY', '').strip()                            # TMDB API Key for movie posters on website (get free key from themoviedb.org)
 CAPTION_LANGUAGES = ["Bhojpuri", "Hindi", "Bengali", "Tamil", "English", "Bangla", "Telugu", "Malayalam", "Kannada", "Marathi", "Punjabi", "Bengoli", "Gujrati", "Korean", "Gujarati", "Spanish", "French", "German", "Chinese", "Arabic", "Portuguese", "Russian", "Japanese", "Odia", "Assamese", "Urdu"]
 
 # ============================
@@ -188,7 +194,10 @@ if 'DYNO' in environ:
 else:
     ON_HEROKU = False
 BIND_ADRESS = str(getenv('WEB_SERVER_BIND_ADDRESS', '0.0.0.0'))
-FQDN = str(getenv('FQDN', BIND_ADRESS)) if not ON_HEROKU or getenv('FQDN') else APP_NAME+'.herokuapp.com'
+# Railway injects RAILWAY_PUBLIC_DOMAIN automatically once you generate a domain, so FQDN is optional there.
+_DEFAULT_FQDN = getenv('RAILWAY_PUBLIC_DOMAIN') or getenv('RAILWAY_STATIC_URL') or BIND_ADRESS
+FQDN = str(getenv('FQDN', _DEFAULT_FQDN)) if not ON_HEROKU or getenv('FQDN') else APP_NAME+'.herokuapp.com'
+FQDN = FQDN.replace('https://', '').replace('http://', '').strip('/')
 URL = "https://{}/".format(FQDN) if ON_HEROKU or NO_PORT else "https://{}/".format(FQDN, PORT)
 SLEEP_THRESHOLD = int(environ.get('SLEEP_THRESHOLD', '60'))
 WORKERS = int(environ.get('WORKERS', '4'))
@@ -201,7 +210,7 @@ if 'DYNO' in environ:
     APP_NAME = str(getenv('APP_NAME'))
 else:
     ON_HEROKU = False
-HAS_SSL = bool(getenv('HAS_SSL', True))
+HAS_SSL = is_enabled(getenv('HAS_SSL', 'True'), True)   # (old code: bool('False') was True!)
 if HAS_SSL:
     URL = "https://{}/".format(FQDN)
 else:

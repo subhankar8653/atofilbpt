@@ -368,6 +368,39 @@ async function savePosterCache(title, year, tmdbData) {
   } catch { /* silently ignore — cache save fail hona critical nahi */ }
 }
 
+// ── Server-side metadata (poster + banner + logo + movie|series|anime) ─────────────────
+// The bot backend resolves & caches artwork (TMDB / AniList / Cinemeta), so the browser makes ONE call
+// instead of N TMDB calls and no TMDB key has to be exposed. Returns null on any failure -> old TMDB path runs.
+async function fetchServerMeta(title, year) {
+  try {
+    const params = new URLSearchParams({ title });
+    if (year) params.set("year", year);
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 9000);
+    const res = await fetch(`${API_BASE}/api/meta?${params}`, { signal: ctrl.signal });
+    clearTimeout(timer);
+    if (!res.ok) return null;
+    const d = await res.json();
+    if (!d || !d.matched || !(d.poster || d.backdrop)) return null;
+    return { ...d, id: d.id || d.tmdbId, tmdbId: d.tmdbId || d.id };
+  } catch { return null; }
+}
+
+async function fetchServerHome(category, limit, offset) {
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 25000);
+    const page = offset > 0 ? Math.floor(offset / API_FETCH_BATCH) + 1 : 1;
+    const params = new URLSearchParams({ category, limit, page, batch: API_FETCH_BATCH });
+    const res = await fetch(`${API_BASE}/api/home?${params}`, { signal: ctrl.signal });
+    clearTimeout(timer);
+    if (!res.ok) return null;
+    const d = await res.json();
+    if (!d || !Array.isArray(d.items)) return null;
+    return { items: d.items, rawApiCount: d.rawApiCount || d.items.length };
+  } catch { return null; }
+}
+
 async function enrichWithTMDB(title, year) {
   const key = `e_${title}_${year}`;
   if (tmdbCache.has(key)) return tmdbCache.get(key);
@@ -375,7 +408,14 @@ async function enrichWithTMDB(title, year) {
 
   const promise = (async () => {
     try {
-      // DB cache check removed — seedha TMDB pe jao (faster load)
+      // 1) backend (cached, no browser key needed) -> 2) fall back to direct TMDB below
+      const srv = await fetchServerMeta(title, year);
+      if (srv) {
+        if (tmdbCache.size >= TMDB_CACHE_MAX) tmdbCache.delete(tmdbCache.keys().next().value);
+        tmdbCache.set(key, srv);
+        tmdbInFlight.delete(key);
+        return srv;
+      }
       const searches = [year ? { query: title, year } : null, { query: title }].filter(Boolean);
       let result = null;
       for (const params of searches) {
@@ -448,6 +488,13 @@ const CATEGORY_SEARCH_QUERY = {
 };
 
 async function fetchDBCategory(category, limit = 12, offset = 0) {
+  // Fast path: the server already parsed names, detected movie/series/anime and attached artwork.
+  const _srv = await fetchServerHome(category, limit, offset);
+  if (_srv) {
+    const _pMap0 = { "all": 26, "movies": 32, "webseries": 38, "anime": 44, "cartoon": 50, "korean": 56 };
+    if (_pMap0[category]) window.__splashProgress?.(_pMap0[category], category);
+    return _srv;
+  }
   try {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 20000);

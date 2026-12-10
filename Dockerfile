@@ -4,6 +4,7 @@ RUN apt update && \
     apt install -y --no-install-recommends git ffmpeg mediainfo && \
     rm -rf /var/lib/apt/lists/*
 
+ENV PYTHONUNBUFFERED=1
 WORKDIR /SuhaniBots
 
 COPY requirements.txt ./

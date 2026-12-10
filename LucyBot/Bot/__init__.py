@@ -1,3 +1,4 @@
+import os
 import logging
 import logging.config
 logging.config.fileConfig('logging.conf')
@@ -31,9 +32,10 @@ class CodeflixBot(Client):
             api_id=API_ID,
             api_hash=API_HASH,
             bot_token=BOT_TOKEN,
-            workers=150,
+            workers=int(os.environ.get("BOT_WORKERS", "150")),
             plugins={"root": "plugins"},
             sleep_threshold=5,
+            max_concurrent_transmissions=int(os.environ.get("MAX_CONCURRENT_TRANSMISSIONS", "10")),
         )
     async def iter_messages(
         self,
@@ -76,5 +78,9 @@ class CodeflixBot(Client):
       
 Codeflix = CodeflixBot()
 
-multi_clients = {}
-work_loads = {}
+# shared registries used by the streaming engine (LucyBot/util/custom_dl.py)
+multi_clients = {}      # index -> pyrogram Client
+work_loads = {}         # index -> active streams
+client_dc_map = {}      # index -> home DC of that bot
+client_failures = {}    # index -> recent failure score (decays)
+client_avg_mbps = {}    # index -> smoothed throughput

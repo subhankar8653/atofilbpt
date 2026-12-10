@@ -65,6 +65,9 @@ langdetect
 # IMDB
 cinemagoer
 
+# Fast fuzzy title matching (optional: code falls back to difflib)
+rapidfuzz
+
 # Other Tools
 apscheduler
 opencv-python-headless==4.8.1.78

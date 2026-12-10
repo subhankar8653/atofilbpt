@@ -6,11 +6,28 @@ from datetime import datetime
 from database.users_chats_db import db
 from database.poster_cache_db import ensure_index
 from info import LOG_CHANNEL
+from database.media_meta_db import MongoMetaStore
+from LucyBot.meta import resolver as meta_resolver
+from LucyBot.util.custom_dl import decay_client_failures
+import asyncio
 
 async def web_server():
     await ensure_index()  # poster cache ka MongoDB index ready karo
+    store = MongoMetaStore()          # persistent poster/banner/type cache (survives restarts)
+    await store.ensure_index()
+    meta_resolver.set_store(store)
     web_app = web.Application(client_max_size=30000000, middlewares=[cors_middleware])
     web_app.add_routes(routes)
+
+    async def _start_background(app):
+        app["decay_task"] = asyncio.create_task(decay_client_failures())
+
+    async def _stop_background(app):
+        app["decay_task"].cancel()
+        await meta_resolver.close()
+
+    web_app.on_startup.append(_start_background)
+    web_app.on_cleanup.append(_stop_background)
     return web_app
 
 async def check_expired_premium(client):
